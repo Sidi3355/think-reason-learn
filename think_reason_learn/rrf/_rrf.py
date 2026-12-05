@@ -60,7 +60,7 @@ from think_reason_learn.llm import (
     mean_tokens,
 )
 
-from ._decision import answers_text, default_question
+from ._decision import ANSWER_STYLES, AnswerStyle, answers_text, default_question
 from ._prompts import INSTRUCTIONS_PURPOSE, QUESTION_INSTRUCTIONS, question_prompt
 from ._selection import as_yes, question_stats, rank, tune_vote
 
@@ -117,6 +117,11 @@ class RRF(BinaryTRLClassifier):
         combiner_question: The question ``combiner_model`` answers about each
             sample's answers. ``None`` asks whether the sample is the positive
             class, given ``task``.
+        combiner_answers: How ``combiner_model`` reads each answer:
+            ``"yes_no"``, the answer cut at 0.5; ``"percent"``, the answerer's
+            probability of yes as a whole percent; or ``"bands"``, one of five
+            words from ``no`` to ``yes`` (see ``answers_text``). ``"yes_no"``
+            drops the probability, which the other combiners use.
         max_rules: Most questions the combiner may use, the best by F-beta.
         cv: Folds for tuning the elastic net or the vote.
         screening_size: Score every question on this many samples (int) or
@@ -149,6 +154,7 @@ class RRF(BinaryTRLClassifier):
         combiner: Combiner = "elasticnet",
         combiner_model: Models | None = None,
         combiner_question: str | None = None,
+        combiner_answers: AnswerStyle = "yes_no",
         max_rules: int | None = None,
         cv: int = 3,
         screening_size: int | float | None = None,
@@ -173,6 +179,7 @@ class RRF(BinaryTRLClassifier):
         self.combiner = combiner
         self.combiner_model = combiner_model
         self.combiner_question = combiner_question
+        self.combiner_answers = combiner_answers
         self.max_rules = max_rules
         self.cv = cv
         self.screening_size = screening_size
@@ -185,6 +192,7 @@ class RRF(BinaryTRLClassifier):
     combiner: Combiner
     combiner_model: Models | None
     combiner_question: str | None
+    combiner_answers: AnswerStyle
     instructions_: str
     questions_: pd.DataFrame
     rules_: tuple[str, ...]
@@ -192,6 +200,8 @@ class RRF(BinaryTRLClassifier):
     combiner_: LinearCombiner | None
     decision_question_: str | None
     """What the decision model is asked, when ``combiner="decision"`` was fitted."""
+    decision_answers_: AnswerStyle | None
+    """How the decision model reads each answer, when it was fitted."""
     threshold_: float
 
     def answers(self, X: TextInput) -> pd.DataFrame:
@@ -230,7 +240,7 @@ class RRF(BinaryTRLClassifier):
         question = getattr(self, "decision_question_", None)
         if question is not None:
             scores = await self._decision_scores(
-                self.rules_, answers, question, session
+                self.rules_, answers, question, session, self._decision_style()
             )
             return self._binary_proba(scores)
         return self._binary_proba(self._positive_scores(answers))
@@ -285,7 +295,9 @@ class RRF(BinaryTRLClassifier):
         answerer = self._models("answerer", "answer")
         plan = [estimate_answers(answerer, texts, list(self.rules_))]
         if getattr(self, "decision_question_", None) is not None:
-            state = answers_text(self.rules_, [0.0] * len(self.rules_))
+            state = answers_text(
+                self.rules_, [0.0] * len(self.rules_), self._decision_style()
+            )
             plan.append(
                 estimate_answers(
                     self._models("combiner_model", "answer"),
@@ -314,7 +326,7 @@ class RRF(BinaryTRLClassifier):
 
         Raises:
             ValueError: ``combiner`` is unknown, or ``"decision"`` without a
-                ``combiner_model``.
+                ``combiner_model`` or with an unknown ``combiner_answers``.
         """
         if self.combiner not in _COMBINERS:
             raise ValueError(
@@ -322,12 +334,24 @@ class RRF(BinaryTRLClassifier):
             )
         if self.combiner != "decision":
             return ()
+        if self.combiner_answers not in ANSWER_STYLES:
+            raise ValueError(
+                f"combiner_answers={self.combiner_answers!r} is not one of "
+                f"{list(ANSWER_STYLES)}."
+            )
         if self.combiner_model is None:
             raise ValueError(
                 'combiner="decision" needs combiner_model=..., a decision model '
                 'such as "jev".'
             )
         return self._models("combiner_model", "answer")
+
+    def _decision_style(self) -> AnswerStyle:
+        """How the fitted decision model reads answers.
+
+        A model saved before ``combiner_answers`` existed read ``"yes_no"``.
+        """
+        return getattr(self, "decision_answers_", None) or "yes_no"
 
     def _writer(self) -> tuple[Endpoint, ...]:
         """The generator, if questions are written: ``n_prompts=0`` needs none."""
@@ -464,6 +488,7 @@ class RRF(BinaryTRLClassifier):
         )
         self.combiner_, self.min_votes_ = None, 0
         self.decision_question_ = None
+        self.decision_answers_ = None
         if self.combiner == "vote":
             # Tuning the vote is CPU work: off the shared event loop.
             used = await asyncio.to_thread(self._fit_vote, yes, positive)
@@ -551,12 +576,17 @@ class RRF(BinaryTRLClassifier):
         self.decision_question_ = self.combiner_question or default_question(
             self._task(), self._positive_label()
         )
+        self.decision_answers_ = self.combiner_answers
         if not ranked:
             self.threshold_ = math.inf
             return []
         rules = [questions[j] for j in ranked]
         scores = await self._decision_scores(
-            rules, answers[:, ranked], self.decision_question_, session
+            rules,
+            answers[:, ranked],
+            self.decision_question_,
+            session,
+            self.combiner_answers,
         )
         self.threshold_ = best_threshold(scores, positive, self.beta)
         return ranked
@@ -567,6 +597,7 @@ class RRF(BinaryTRLClassifier):
         answers: npt.NDArray[np.float64],
         question: str,
         session: LLMSession,
+        style: AnswerStyle,
     ) -> npt.NDArray[np.float64]:
         """The decision model's probability that each sample is positive.
 
@@ -575,7 +606,7 @@ class RRF(BinaryTRLClassifier):
         """
         if not len(answers):
             return np.zeros(0)
-        states = [answers_text(rules, row) for row in answers]
+        states = [answers_text(rules, row, style) for row in answers]
         replies = await session.answer(
             self._models("combiner_model", "answer"),
             states,
@@ -595,6 +626,7 @@ class RRF(BinaryTRLClassifier):
             "rules": list(self.rules_),
             "min_votes": self.min_votes_,
             "decision_question": getattr(self, "decision_question_", None),
+            "decision_answers": getattr(self, "decision_answers_", None),
             "threshold": self.threshold_,
             "questions": self.questions_.to_dict("records"),
         }

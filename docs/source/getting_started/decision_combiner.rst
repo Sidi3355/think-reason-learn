@@ -51,6 +51,37 @@ Using it
 A server on your own machine needs no key: with none set, no key header is sent. Pass ``api_key=...`` in the
 ``LLM`` if your server requires one.
 
+Keeping the answerer's probability
+----------------------------------
+
+The other combiners weigh each answer's probability of yes. Written as ``yes`` or ``no``, an answer loses it: a
+0.51 and a 0.99 read the same. ``combiner_answers`` sets how each line ends:
+
+.. list-table::
+   :header-rows: 1
+
+   * - ``combiner_answers``
+     - A probability of 0.83
+     - A probability of 0.12
+   * - ``"yes_no"`` (the default)
+     - ``yes``
+     - ``no``
+   * - ``"percent"``
+     - ``83% yes``
+     - ``12% yes``
+   * - ``"bands"``
+     - ``yes``
+     - ``no``
+
+``"bands"`` writes one of five words: ``no``, ``probably no``, ``unsure``, ``probably yes`` or ``yes``, for a
+probability below 0.2, 0.4, 0.6, 0.8, or from 0.8 up. An unanswered question reads ``unknown`` in every style.
+
+.. code-block:: python
+
+   model = RRF(..., combiner="decision", combiner_model=kev, combiner_answers="percent")
+
+A fitted model keeps the style it was fitted with (``decision_answers_``) and predicts with it.
+
 Teaching the decision model your task
 -------------------------------------
 
@@ -64,6 +95,7 @@ answers, so training and prediction see exactly the same format.
 
    answers = model.answers(X_train)  # probability of yes, one column per rule
    states = [answers_text(model.rules_, row) for row in answers.to_numpy()]
+   # With combiner_answers="percent", pass the same style: answers_text(rules, row, "percent")
    # Train your decision model on (state, label) pairs, then serve it and refit
    # RRF with it as combiner_model. Kev's trainer takes one JSON line per sample:
    # {"state": state, "questions": {"positive": {"type": "noul",

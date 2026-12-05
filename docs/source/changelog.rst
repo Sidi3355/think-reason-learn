@@ -8,6 +8,9 @@ Unreleased
   and its probability is the score, with an F-beta threshold. ``think_reason_learn.rrf.answers_text`` builds
   that text, so a decision model can be fine-tuned on exactly what it will read. See
   :doc:`getting_started/decision_combiner`.
+- The decision combiner can keep the answerer's probability: ``combiner_answers="percent"`` writes each answer as
+  ``83% yes`` and ``"bands"`` as one of five words from ``no`` to ``yes``, instead of ``yes`` or ``no`` cut at 0.5
+  (``"yes_no"``, the default).
 
 0.4.0
 -----

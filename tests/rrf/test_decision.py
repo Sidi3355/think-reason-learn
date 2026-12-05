@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -87,6 +88,32 @@ def test_answers_text_is_one_line_per_rule_in_order() -> None:
         answers_text(["a", "b", "c"], [0.1, 0.2])
 
 
+def test_answers_text_can_keep_the_probability() -> None:
+    probabilities = [0.0, 0.125, 0.5, 0.799, 0.8, float("nan")]
+    questions = [f"Q{i}?" for i in range(len(probabilities))]
+    percent = answers_text(questions, probabilities, "percent").splitlines()
+    assert [line.split(" ", 1)[1] for line in percent] == [
+        "0% yes",
+        "13% yes",  # a half rounds up
+        "50% yes",
+        "80% yes",
+        "80% yes",
+        "unknown",
+    ]
+    bands = answers_text(questions, probabilities, "bands").splitlines()
+    assert [line.split(" ", 1)[1] for line in bands] == [
+        "no",
+        "no",
+        "unsure",
+        "probably yes",
+        "yes",
+        "unknown",
+    ]
+    assert answers_text(["Q?"], [0.3], "bands") == "Q? probably no"
+    with pytest.raises(ValueError, match="style='stars' is not one of"):
+        answers_text(["Q?"], [0.3], "stars")  # pyright: ignore[reportArgumentType]
+
+
 def test_the_decision_model_reads_the_answers_and_decides(
     models: tuple[FakeLLM, FakeLLM, Decider],
 ) -> None:
@@ -133,6 +160,49 @@ def test_the_default_question_names_the_task_and_positive_class(
     assert decider.read[0][1] == model.decision_question_
 
 
+def test_the_decision_model_can_read_probabilities(
+    models: tuple[FakeLLM, FakeLLM, Decider], tmp_path: Path
+) -> None:
+    _, _, decider = models
+    model = rrf(combiner_answers="percent").fit(X, Y)
+    assert model.decision_answers_ == "percent"
+    # The answerer said 0.9 or 0.2 to the exit question, and the line keeps it.
+    exit_lines = {
+        line
+        for state, _ in decider.read
+        for line in state.splitlines()
+        if line.startswith(QUESTIONS[0])
+    }
+    assert exit_lines == {f"{QUESTIONS[0]} 90% yes", f"{QUESTIONS[0]} 20% yes"}
+
+    # Prediction writes the answers the way the fit did, also after save and load,
+    # and whatever combiner_answers is set to afterwards.
+    loaded = RRF.load(model.save(tmp_path / "m"))
+    assert loaded.decision_answers_ == "percent"
+    loaded.combiner_answers = "yes_no"
+    reads = len(decider.read)
+    with config_context(cache=False):
+        loaded.predict_proba(["Founder: has exited a company, codes."])
+    [(state, _)] = decider.read[reads:]
+    assert f"{QUESTIONS[0]} 90% yes" in state
+
+
+def test_other_combiners_and_older_models_have_no_answer_style(
+    models: tuple[FakeLLM, FakeLLM, Decider],
+) -> None:
+    assert rrf(combiner="elasticnet").fit(X, Y).decision_answers_ is None
+    # A decision combiner saved before combiner_answers existed read yes/no.
+    model = rrf().fit(X, Y)
+    assert model.decision_answers_ == "yes_no"
+    del model.decision_answers_
+    _, _, decider = models
+    reads = len(decider.read)
+    with config_context(cache=False):
+        model.predict_proba(["Founder: has exited a company, codes."])
+    [(state, _)] = decider.read[reads:]
+    assert f"{QUESTIONS[0]} yes" in state
+
+
 def test_combiner_model_is_needed_before_any_call(
     models: tuple[FakeLLM, FakeLLM, Decider],
 ) -> None:
@@ -141,6 +211,8 @@ def test_combiner_model_is_needed_before_any_call(
         rrf(combiner_model=None).fit(X, Y)
     with pytest.raises(ValueError, match="is not one of"):
         rrf(combiner="average").fit(X, Y)
+    with pytest.raises(ValueError, match="combiner_answers='stars' is not one of"):
+        rrf(combiner_answers="stars").fit(X, Y)
     assert writer.n_calls == judge.n_calls == 0
 
 
@@ -165,12 +237,10 @@ def test_estimate_cost_counts_the_decision_model(
 
 
 def test_save_and_load_keep_the_decision_combiner(
-    models: tuple[FakeLLM, FakeLLM, Decider], tmp_path: object
+    models: tuple[FakeLLM, FakeLLM, Decider], tmp_path: Path
 ) -> None:
-    from pathlib import Path
-
     model = rrf(combiner_question=ASKED).fit(X, Y)
-    folder = model.save(Path(str(tmp_path)) / "m")
+    folder = model.save(tmp_path / "m")
     loaded = RRF.load(folder)
     assert loaded.decision_question_ == ASKED
     assert loaded.rules_ == model.rules_
